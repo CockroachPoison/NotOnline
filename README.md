@@ -2,11 +2,9 @@
 
 # 我没有联网 · NotOnline
 
-**「手机说它没偷跑流量，我不信。」**
+**「真的没有联网。」**
 
 一个系统应用联网防火墙：默认禁止全部系统应用联网，按需白名单放行。
-
-*顺带也管一下你不想让它上网的用户应用。*
 
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square)
 ![Size](https://img.shields.io/badge/Size-~1.1%20MB-22C55E?style=flat-square)
