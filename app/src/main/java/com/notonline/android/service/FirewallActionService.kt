@@ -6,12 +6,15 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.notonline.android.R
 import com.notonline.android.core.FirewallController
+import com.notonline.android.core.FirewallScheduler
 import com.notonline.android.data.AppInventoryLoader
 import com.notonline.android.data.SettingsStore
 import com.notonline.android.i18n.AppStrings
@@ -44,19 +47,30 @@ class FirewallActionService : Service() {
         if (useForeground) {
             ensureChannel(this)
             try {
-                startForeground(NOTIF_ID_ACTION, buildNotification(this))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID_ACTION, buildNotification(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIF_ID_ACTION, buildNotification(this))
+                }
             } catch (e: Throwable) {
                 Log.w("NotOnline", "action service startForeground failed: ${e.message}")
             }
         }
 
         acquireWakeLock()
-        val enable = intent?.action == ACTION_ENABLE
+        val action = intent?.action
+        val effectiveNow = intent?.getLongExtra(EXTRA_EFFECTIVE_NOW, -1L)
+            ?.takeIf { it > 0L }
+            ?: System.currentTimeMillis()
         val appContext = applicationContext
 
         serviceScope.launch {
             try {
-                runToggle(appContext, enable)
+                when (action) {
+                    ACTION_SCHEDULE_SYNC -> runScheduleSync(appContext, effectiveNow)
+                    ACTION_ENABLE -> runToggle(appContext, enable = true)
+                    else -> runToggle(appContext, enable = false)
+                }
             } finally {
                 if (pendingCount.decrementAndGet() <= 0) {
                     releaseWakeLock()
@@ -80,13 +94,13 @@ class FirewallActionService : Service() {
         try {
             val existing = wakeLock
             if (existing != null) {
-                existing.acquire(15_000L)
+                existing.acquire(30_000L)
                 return
             }
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "notonline:tile_action").apply {
                 setReferenceCounted(false)
-                acquire(15_000L)
+                acquire(30_000L)
             }
         } catch (_: Throwable) {
         }
@@ -104,11 +118,32 @@ class FirewallActionService : Service() {
     companion object {
         const val ACTION_ENABLE = "com.notonline.android.ACTION_TILE_ENABLE"
         const val ACTION_DISABLE = "com.notonline.android.ACTION_TILE_DISABLE"
+        const val ACTION_SCHEDULE_SYNC = "com.notonline.android.ACTION_SCHEDULE_SYNC"
         private const val EXTRA_USE_FOREGROUND = "use_foreground"
+        private const val EXTRA_EFFECTIVE_NOW = "effective_now"
         private const val CHANNEL_ID = "notonline_vpn_guard"
         private const val NOTIF_ID_ACTION = 2002
 
         private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun startScheduleSync(
+            context: Context,
+            effectiveNow: Long = System.currentTimeMillis()
+        ): Boolean {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, FirewallActionService::class.java).apply {
+                action = ACTION_SCHEDULE_SYNC
+                putExtra(EXTRA_EFFECTIVE_NOW, effectiveNow)
+                putExtra(EXTRA_USE_FOREGROUND, true)
+            }
+            return try {
+                appContext.startForegroundService(intent)
+                true
+            } catch (e: Throwable) {
+                Log.w("NotOnline", "startScheduleSync FGS failed: ${e.message}")
+                false
+            }
+        }
 
         fun startToggle(context: Context, enable: Boolean) {
             val appContext = context.applicationContext
@@ -139,6 +174,36 @@ class FirewallActionService : Service() {
                         }
                     }
                 }
+            }
+        }
+
+        private suspend fun runScheduleSync(appContext: Context, effectiveNow: Long) {
+            val store = SettingsStore.getInstance(appContext)
+            try {
+                val settings = store.reload()
+                Log.i("NotOnline", "schedule sync effectiveNow=$effectiveNow enabled=${settings.firewallEnabled} backend=${settings.backend}")
+                if (settings.firewallEnabled) {
+                    val groups = AppInventoryLoader.loadUidGroupsForFirewall(
+                        appContext,
+                        includeRootHidden = (settings.backend == FirewallBackend.ROOT)
+                    )
+                    FirewallController.applyFirewall(
+                        context = appContext,
+                        store = store,
+                        settings = store.settings.value,
+                        groups = groups,
+                        nowMillis = effectiveNow
+                    )
+                    FirewallScheduler.notifyTick(effectiveNow)
+                }
+            } catch (e: Throwable) {
+                Log.w("NotOnline", "schedule sync error: ${e.message}")
+            } finally {
+                try {
+                    FirewallScheduler.syncAlarm(appContext, store.settings.value, afterMillis = effectiveNow)
+                } catch (_: Throwable) {
+                }
+                FirewallController.requestTileRefresh(appContext)
             }
         }
 

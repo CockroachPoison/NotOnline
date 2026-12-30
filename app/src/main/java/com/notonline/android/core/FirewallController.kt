@@ -229,19 +229,33 @@ object FirewallController {
             val curChain3 = store.settings.value.appliedShizukuPackages
 
             val res = when (settings.backend) {
-                FirewallBackend.ROOT -> applyViaRoot(
-                    store = store,
-                    blockedUids = blockedUids,
-                    selfUid = context.applicationInfo.uid,
-                    prevChain3Packages = curChain3,
-                    nextChain3Packages = repPkgs
-                )
-                FirewallBackend.SHIZUKU -> applyViaShizuku(context, store, curChain3, repPkgs)
+                FirewallBackend.ROOT -> {
+                    val rootPlan = RootScheduleBuilder.buildWeeklySchedulePlan(
+                        groups = groups,
+                        settings = settings,
+                        selfUid = context.applicationInfo.uid,
+                        nowMillis = nowMillis
+                    )
+                    applyViaRoot(
+                        store = store,
+                        blockedUids = blockedUids,
+                        selfUid = context.applicationInfo.uid,
+                        selfPackage = context.packageName,
+                        prevChain3Packages = curChain3,
+                        nextChain3Packages = repPkgs,
+                        rootSchedulePlan = rootPlan
+                    )
+                }
+                FirewallBackend.SHIZUKU -> {
+                    val shizukuPlan = RootScheduleBuilder.buildShizukuSchedulePlan(groups, settings, nowMillis)
+                    applyViaShizuku(context, store, curChain3, repPkgs, shizukuPlan)
+                }
                 FirewallBackend.VPN -> applyViaVpn(context, blockedPkgs)
             }
 
             if (res.isSuccess) {
                 lastAppliedBackend = settings.backend
+                store.update(commit = true) { it.copy(lastScheduleSyncMillis = nowMillis) }
                 _runtimeState.value = FirewallRuntimeState.Active(
                     backend = settings.backend,
                     blockedUidCount = blockedUids.size,
@@ -312,6 +326,7 @@ object FirewallController {
                 }
                 // 无条件停掉本地 VPN，避免切换模式后仍有隧道残留
                 BlackholeVpnService.stop(context)
+                store.update(commit = true) { it.copy(lastScheduleSyncMillis = 0L) }
                 lastAppliedBackend = null
                 _runtimeState.value = FirewallRuntimeState.Idle
                 requestTileRefresh(context)
@@ -328,7 +343,7 @@ object FirewallController {
             FirewallBackend.ROOT -> {
                 val res = runRootScript(FirewallScriptBuilder.buildRootClearScript(prevShizukuPkgs), "root clear")
                 if (res.isSuccess) {
-                    store.update { it.copy(appliedShizukuPackages = emptySet()) }
+                    store.update(commit = true) { it.copy(appliedShizukuPackages = emptySet()) }
                 }
             }
             FirewallBackend.SHIZUKU -> {
@@ -344,9 +359,13 @@ object FirewallController {
                     val service = bindOrGetShizukuService(context)
                     if (service != null) {
                         try {
+                            try {
+                                service.stopScheduleDaemon(emptyArray())
+                            } catch (_: Throwable) {
+                            }
                             val cmds = FirewallScriptBuilder.buildShizukuClearCommands(prevShizukuPkgs)
                             service.runCommands(cmds.toTypedArray())
-                            store.update { it.copy(appliedShizukuPackages = emptySet()) }
+                            store.update(commit = true) { it.copy(appliedShizukuPackages = emptySet()) }
                         } catch (_: Throwable) {
                             boundService = null
                         }
@@ -366,18 +385,22 @@ object FirewallController {
         store: SettingsStore,
         blockedUids: Set<Int>,
         selfUid: Int,
+        selfPackage: String,
         prevChain3Packages: Set<String>,
-        nextChain3Packages: Set<String>
+        nextChain3Packages: Set<String>,
+        rootSchedulePlan: RootScheduleBuilder.RootSchedulePlan?
     ): Result<Unit> {
         val script = FirewallScriptBuilder.buildRootApplyScript(
             blockedUids = blockedUids,
             selfUid = selfUid,
             prevChain3Packages = prevChain3Packages,
-            nextChain3Packages = nextChain3Packages
+            nextChain3Packages = nextChain3Packages,
+            selfPackage = selfPackage,
+            rootSchedulePlan = rootSchedulePlan
         )
         return runRootScript(script, "root apply").onSuccess { output ->
             if (output.contains("CHAIN3:OK")) {
-                store.update { it.copy(appliedShizukuPackages = nextChain3Packages) }
+                store.update(commit = true) { it.copy(appliedShizukuPackages = nextChain3Packages) }
             }
         }.map { }
     }
@@ -442,7 +465,8 @@ object FirewallController {
         context: Context,
         store: SettingsStore,
         prevPackages: Set<String>,
-        nextPackages: Set<String>
+        nextPackages: Set<String>,
+        shizukuPlan: RootScheduleBuilder.ShizukuSchedulePlan?
     ): Result<Unit> {
         val startMs = System.currentTimeMillis()
         awaitShizukuBinder(2500L)
@@ -468,7 +492,22 @@ object FirewallController {
             val elapsed = System.currentTimeMillis() - startMs
             Log.i("NotOnline", "shizuku apply count=${nextPackages.size} cmds=${cmds.size} (${elapsed}ms) res=$res")
             if (res == "OK") {
-                store.update { it.copy(appliedShizukuPackages = nextPackages) }
+                store.update(commit = true) { it.copy(appliedShizukuPackages = nextPackages) }
+                try {
+                    val daemonRes = if (shizukuPlan != null) {
+                        service.syncScheduleDaemon(
+                            shizukuPlan.formatScheduleTab(),
+                            shizukuPlan.initialStateId,
+                            nextPackages.toTypedArray(),
+                            shizukuPlan.formatStatePackagesCsv()
+                        )
+                    } else {
+                        service.stopScheduleDaemon(nextPackages.toTypedArray())
+                    }
+                    Log.i("NotOnline", "shizuku daemon sync res=$daemonRes hasPlan=${shizukuPlan != null}")
+                } catch (e: Throwable) {
+                    Log.w("NotOnline", "shizuku daemon sync error: ${e.message}")
+                }
                 Result.success(Unit)
             } else {
                 Result.failure(IllegalStateException(res))

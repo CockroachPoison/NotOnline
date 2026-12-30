@@ -64,6 +64,7 @@ import com.notonline.android.core.ScheduleEngine
 import com.notonline.android.i18n.LocalStrings
 import com.notonline.android.i18n.LocalizedStrings
 import com.notonline.android.model.AppSettings
+import com.notonline.android.model.FirewallBackend
 import com.notonline.android.model.ScheduleAction
 import com.notonline.android.model.ScheduleRule
 import com.notonline.android.model.UidGroup
@@ -85,7 +86,8 @@ fun SchedulesScreen(
     onEditRule: (ScheduleRule) -> Unit,
     onToggleRule: (ScheduleRule, Boolean) -> Unit,
     onEnableFirewall: () -> Unit,
-    onRequestExactAlarm: () -> Unit
+    onRequestExactAlarm: () -> Unit,
+    onOpenVpnSettings: () -> Unit
 ) {
     val p = LocalPalette.current
     val s = LocalStrings.current
@@ -202,6 +204,33 @@ fun SchedulesScreen(
                                 containerColor = p.elevatedBg,
                                 contentColor = p.textPrimary,
                                 onClick = onRequestExactAlarm
+                            )
+                        }
+                    }
+                }
+
+                // VPN 模式下提醒锁定后台卡片，避免上滑清理触发系统强停
+                if (settings.backend == FirewallBackend.VPN) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    GroupCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = s["sched_vpn_lock_hint"],
+                                color = p.dangerFg,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            PillButton(
+                                text = s["sched_vpn_open_settings"],
+                                containerColor = p.dangerBg,
+                                contentColor = p.dangerFg,
+                                onClick = onOpenVpnSettings
                             )
                         }
                     }

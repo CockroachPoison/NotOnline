@@ -69,7 +69,7 @@ object FirewallScheduler {
         } else {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pi)
         }
-        Log.i("NotOnline", "schedule alarm at=$next exact=$usedExact")
+        Log.i("NotOnline", "schedule alarm at=$next exact=$usedExact afterMillis=$afterMillis")
         return next
     }
 

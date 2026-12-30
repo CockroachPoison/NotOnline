@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
     <!-- Android 11+ 检测并打开 Shizuku -->
     <queries>
@@ -70,14 +71,14 @@
                 android:value="Local VPN firewall blackhole for selected apps" />
         </service>
 
-        <!-- 快捷磁贴冷启动切换规则时的短时前台服务，防止无后台时被系统冻结或清理 -->
+        <!-- 快捷磁贴与定时规则切换时的短时前台服务，防止无后台时被系统冻结或清理 -->
         <service
             android:name=".service.FirewallActionService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Short-lived foreground service applying firewall rules from Quick Settings tile" />
+                android:value="Short-lived foreground service applying firewall rules from Quick Settings tile or scheduled alarms" />
         </service>
 
         <!-- 下拉快捷开关磁贴 -->
@@ -92,12 +93,13 @@
             </intent-filter>
         </service>
 
-        <!-- 开机自动恢复 Root / Shizuku 规则 -->
+        <!-- 开机或应用更新后自动恢复 Root / Shizuku 规则与定时闹钟 -->
         <receiver
             android:name=".service.BootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

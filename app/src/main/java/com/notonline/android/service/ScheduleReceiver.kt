@@ -8,6 +8,7 @@ import android.os.PowerManager
 import android.util.Log
 import com.notonline.android.core.FirewallController
 import com.notonline.android.core.FirewallScheduler
+import com.notonline.android.core.ScheduleEngine
 import com.notonline.android.data.AppInventoryLoader
 import com.notonline.android.data.SettingsStore
 import com.notonline.android.model.FirewallBackend
@@ -35,11 +36,16 @@ class ScheduleReceiver : BroadcastReceiver() {
 
         val now = System.currentTimeMillis()
         val targetTime = intent.getLongExtra(FirewallScheduler.EXTRA_TARGET_TIME, -1L)
-        // 若系统提前几毫秒触发闹钟，按目标时间+500ms 评估，避免仍落在上一分钟或重复触发
-        val effectiveNow = if (action == FirewallScheduler.ACTION_SCHEDULE_TICK && targetTime in now..(now + 2_000L)) {
-            targetTime + 500L
+        val effectiveNow = if (action == FirewallScheduler.ACTION_SCHEDULE_TICK) {
+            ScheduleEngine.computeEffectiveTickMillis(now, targetTime)
         } else {
             now
+        }
+
+        // 优先提升到前台服务执行，避免冷启动 BroadcastReceiver 被 ColorOS/Doze 冻结
+        if (FirewallActionService.startScheduleSync(context, effectiveNow)) {
+            Log.i("NotOnline", "schedule tick delegated to FGS action=$action effectiveNow=$effectiveNow")
+            return
         }
 
         val pending = goAsync()
@@ -47,7 +53,7 @@ class ScheduleReceiver : BroadcastReceiver() {
         val wakeLock = try {
             pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "notonline:schedule")?.apply {
                 setReferenceCounted(false)
-                acquire(20_000L)
+                acquire(25_000L)
             }
         } catch (_: Throwable) {
             null

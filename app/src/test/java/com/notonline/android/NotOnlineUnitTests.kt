@@ -2,7 +2,9 @@ package com.notonline.android
 
 import com.notonline.android.core.FirewallPolicy
 import com.notonline.android.core.FirewallScriptBuilder
+import com.notonline.android.core.RootScheduleBuilder
 import com.notonline.android.core.ScheduleEngine
+import com.notonline.android.core.ShizukuFirewallService
 import com.notonline.android.data.RootPackageInventory
 import com.notonline.android.i18n.AppStrings
 import com.notonline.android.model.AccentOption
@@ -380,5 +382,330 @@ class NotOnlineUnitTests {
 
         assertEquals(setOf("u1"), ScheduleEngine.computeDragSelection(setOf("u1"), userKeys, -1, 2, selectMode = true))
         assertEquals(setOf("u1"), ScheduleEngine.computeDragSelection(setOf("u1"), emptyList(), 0, 0, selectMode = true))
+    }
+
+    @Test
+    fun testScheduleTickEffectiveTimeAndBoundaryCatchUp() {
+        val tz = TimeZone.getTimeZone("Asia/Shanghai")
+        fun ts(year: Int, month1Based: Int, day: Int, hour: Int, minute: Int, second: Int = 0): Long {
+            return Calendar.getInstance(tz).apply {
+                set(year, month1Based - 1, day, hour, minute, second)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+
+        val target = ts(2026, 12, 30, 9, 0, 0)
+        // 提前 5 秒 / 25 秒：修正为 target + 1000ms，避免仍停留在 08:59
+        assertEquals(target + 1_000L, ScheduleEngine.computeEffectiveTickMillis(target - 5_000L, target))
+        assertEquals(target + 1_000L, ScheduleEngine.computeEffectiveTickMillis(target - 25_000L, target))
+        // 提前超过 30 秒：保持当前时间
+        assertEquals(target - 60_000L, ScheduleEngine.computeEffectiveTickMillis(target - 60_000L, target))
+        // 准点 / 延迟 3 秒
+        assertEquals(target + 1_000L, ScheduleEngine.computeEffectiveTickMillis(target, target))
+        assertEquals(target + 3_000L, ScheduleEngine.computeEffectiveTickMillis(target + 3_000L, target))
+        // 无效目标时间戳
+        assertEquals(target - 5_000L, ScheduleEngine.computeEffectiveTickMillis(target - 5_000L, -1L))
+
+        val dayRule = ScheduleRule(
+            id = "r_catchup",
+            name = "Morning",
+            enabled = true,
+            action = ScheduleAction.BLOCK,
+            startMinute = 9 * 60,
+            endMinute = 18 * 60,
+            daysOfWeek = ScheduleRule.ALL_DAYS_MASK,
+            targetRuleKeys = setOf("com.chat.app")
+        )
+        // 提前触发修正后，下一次边界必须推进到 18:00，而不是重复返回 09:00
+        val eff = ScheduleEngine.computeEffectiveTickMillis(target - 20_000L, target)
+        assertTrue(ScheduleEngine.isRuleActiveAt(dayRule, eff, tz))
+        assertEquals(
+            ts(2026, 12, 30, 18, 0, 0),
+            ScheduleEngine.findNextBoundaryMillis(listOf(dayRule), eff, tz)
+        )
+
+        // 跨越边界检测
+        assertTrue(
+            ScheduleEngine.hasBoundaryBetween(
+                listOf(dayRule),
+                lastAppliedMillis = ts(2026, 12, 30, 8, 50),
+                nowMillis = ts(2026, 12, 30, 9, 5),
+                tz = tz
+            )
+        )
+        assertTrue(
+            ScheduleEngine.hasBoundaryBetween(
+                listOf(dayRule),
+                lastAppliedMillis = ts(2026, 12, 30, 8, 50),
+                nowMillis = ts(2026, 12, 30, 9, 0),
+                tz = tz
+            )
+        )
+        assertFalse(
+            ScheduleEngine.hasBoundaryBetween(
+                listOf(dayRule),
+                lastAppliedMillis = ts(2026, 12, 30, 9, 10),
+                nowMillis = ts(2026, 12, 30, 12, 0),
+                tz = tz
+            )
+        )
+        assertFalse(
+            ScheduleEngine.hasBoundaryBetween(
+                listOf(dayRule.copy(enabled = false)),
+                lastAppliedMillis = ts(2026, 12, 30, 8, 50),
+                nowMillis = ts(2026, 12, 30, 9, 5),
+                tz = tz
+            )
+        )
+        assertFalse(
+            ScheduleEngine.hasBoundaryBetween(
+                listOf(dayRule),
+                lastAppliedMillis = 0L,
+                nowMillis = ts(2026, 12, 30, 9, 5),
+                tz = tz
+            )
+        )
+    }
+
+    @Test
+    fun testRootSelfWhitelistAndEmptyChain3Clear() {
+        val applyEmptyWithPrev = FirewallScriptBuilder.buildRootApplyScript(
+            blockedUids = emptySet(),
+            selfUid = 10300,
+            prevChain3Packages = setOf("com.old.a"),
+            nextChain3Packages = emptySet(),
+            selfPackage = "com.notonline.android"
+        )
+        assertTrue(applyEmptyWithPrev.contains("dumpsys deviceidle whitelist +com.notonline.android"))
+        assertTrue(applyEmptyWithPrev.contains("cmd appops set com.notonline.android SCHEDULE_EXACT_ALARM allow"))
+        assertTrue(applyEmptyWithPrev.contains("cmd appops set com.notonline.android RUN_ANY_IN_BACKGROUND allow"))
+        assertTrue(applyEmptyWithPrev.contains("cmd connectivity set-package-networking-enabled true com.old.a"))
+        assertTrue(applyEmptyWithPrev.contains("cmd connectivity set-chain3-enabled false"))
+        assertTrue(applyEmptyWithPrev.contains("C3=CHAIN3:OK_INC"))
+
+        val applyNonEmpty = FirewallScriptBuilder.buildRootApplyScript(
+            blockedUids = setOf(10050),
+            selfUid = 10300,
+            prevChain3Packages = setOf("com.old.a"),
+            nextChain3Packages = setOf("com.new.b"),
+            selfPackage = "com.notonline.android"
+        )
+        assertTrue(applyNonEmpty.contains("disabled|false"))
+
+        val shizukuEmpty = FirewallScriptBuilder.buildShizukuApplyCommands(
+            prevPackages = setOf("com.old.a"),
+            nextPackages = emptySet()
+        )
+        assertEquals(
+            listOf(
+                "cmd connectivity set-chain3-enabled false",
+                "cmd connectivity set-package-networking-enabled true com.old.a"
+            ),
+            shizukuEmpty
+        )
+    }
+
+    @Test
+    fun testRootSchedulePlanAndDaemonScript() {
+        val tz = TimeZone.getTimeZone("Asia/Shanghai")
+        fun ts(year: Int, month1Based: Int, day: Int, hour: Int, minute: Int): Long {
+            return Calendar.getInstance(tz).apply {
+                set(year, month1Based - 1, day, hour, minute, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+
+        val userApp = group(10200, "com.chat.app", isSystem = false)
+        val sysApp = group(10050, "com.vendor.ads", isSystem = true)
+        val groups = listOf(userApp, sysApp)
+
+        val ruleNight = ScheduleRule(
+            id = "r1",
+            name = "Night",
+            enabled = true,
+            action = ScheduleAction.BLOCK,
+            startMinute = 0,
+            endMinute = 7 * 60,
+            daysOfWeek = ScheduleRule.ALL_DAYS_MASK,
+            targetRuleKeys = setOf("com.chat.app")
+        )
+        val ruleTest = ScheduleRule(
+            id = "r2",
+            name = "Midday",
+            enabled = true,
+            action = ScheduleAction.BLOCK,
+            startMinute = 11 * 60 + 28,
+            endMinute = 11 * 60 + 30,
+            daysOfWeek = ScheduleRule.ALL_DAYS_MASK,
+            targetRuleKeys = setOf("com.chat.app")
+        )
+        val settings = AppSettings(schedules = listOf(ruleNight, ruleTest))
+
+        // 2026-12-30 是周三 (dayIdx = 2)
+        val plan = RootScheduleBuilder.buildWeeklySchedulePlan(
+            groups = groups,
+            settings = settings,
+            selfUid = 10466,
+            nowMillis = ts(2026, 12, 30, 11, 29),
+            tz = tz
+        )!!
+        assertEquals(2, plan.states.size)
+        assertEquals(28, plan.entries.size)
+        assertEquals(plan.entries.sortedBy { it.weekMinute }, plan.entries)
+        // 周三 11:29 位于 11:28..11:30 禁网状态内
+        val blockedStateId = plan.states.first { 10200 in it.blockedUids }.id
+        val allowedStateId = plan.states.first { 10200 !in it.blockedUids }.id
+        assertEquals(blockedStateId, plan.initialStateId)
+        assertEquals(blockedStateId, RootScheduleBuilder.resolveStateForWeekMinute(plan.entries, 0))
+        assertEquals(allowedStateId, RootScheduleBuilder.resolveStateForWeekMinute(plan.entries, 7 * 60))
+        // 周一 00:00 之前回绕到周日最后状态
+        val entriesLateStart = listOf(
+            RootScheduleBuilder.RootScheduleEntry(60, 1),
+            RootScheduleBuilder.RootScheduleEntry(120, 0)
+        )
+        assertEquals(0, RootScheduleBuilder.resolveStateForWeekMinute(entriesLateStart, 10))
+
+        // 无规则或所有状态一致时返回 null
+        assertNull(
+            RootScheduleBuilder.buildWeeklySchedulePlan(groups, AppSettings(), 10466, ts(2026, 12, 30, 12, 0), tz)
+        )
+        val redundantRule = ruleTest.copy(targetRuleKeys = setOf("com.vendor.ads")) // 系统应用本就默认禁网
+        assertNull(
+            RootScheduleBuilder.buildWeeklySchedulePlan(
+                groups,
+                AppSettings(schedules = listOf(redundantRule)),
+                10466,
+                ts(2026, 12, 30, 12, 0),
+                tz
+            )
+        )
+
+        val apply = FirewallScriptBuilder.buildRootApplyScript(
+            blockedUids = setOf(10050, 10200),
+            selfUid = 10466,
+            prevChain3Packages = setOf("com.vendor.ads"),
+            nextChain3Packages = setOf("com.vendor.ads", "com.chat.app"),
+            selfPackage = "com.notonline.android",
+            rootSchedulePlan = plan
+        )
+        assertTrue(apply.contains("/sys/fs/cgroup/cgroup.procs"))
+        assertTrue(apply.contains("/dev/freezer/cgroup.procs"))
+        assertTrue(apply.contains("setsid sh"))
+        assertTrue(apply.contains("</dev/null >/dev/null 2>&1 &"))
+        assertTrue(apply.contains("schedule.tab"))
+        assertTrue(apply.contains("state_0.sh"))
+        assertTrue(apply.contains("state_1.sh"))
+        assertTrue(apply.contains("cur_chain3.list"))
+        assertTrue(apply.contains("grep -qiE '(enabled|^true\$)'"))
+
+        val clear = FirewallScriptBuilder.buildRootClearScript(setOf("com.vendor.ads"))
+        assertTrue(clear.contains("daemon.pid"))
+        assertTrue(clear.contains("cur_chain3.list"))
+        assertTrue(clear.contains("rm -rf \"${RootScheduleBuilder.SCHED_DIR}\" \"${RootScheduleBuilder.SHIZUKU_SCHED_DIR}\""))
+    }
+
+    @Test
+    fun testShizukuSchedulePlanAndCrossBackendCleanup() {
+        val tz = TimeZone.getTimeZone("Asia/Shanghai")
+        fun ts(year: Int, month1Based: Int, day: Int, hour: Int, minute: Int): Long {
+            return Calendar.getInstance(tz).apply {
+                set(year, month1Based - 1, day, hour, minute, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+
+        val userApp = group(10200, "com.chat.app", isSystem = false)
+        val sysApp = group(10050, "com.vendor.ads", isSystem = true)
+        val noNetApp = group(10201, "com.local.calc", isSystem = false).copy(requestsInternet = false)
+        val groups = listOf(userApp, sysApp, noNetApp)
+
+        val ruleNight = ScheduleRule(
+            id = "r1",
+            name = "Night",
+            enabled = true,
+            action = ScheduleAction.BLOCK,
+            startMinute = 0,
+            endMinute = 7 * 60,
+            daysOfWeek = ScheduleRule.ALL_DAYS_MASK,
+            targetRuleKeys = setOf("com.chat.app")
+        )
+        val ruleTest = ScheduleRule(
+            id = "r2",
+            name = "Midday",
+            enabled = true,
+            action = ScheduleAction.BLOCK,
+            startMinute = 11 * 60 + 28,
+            endMinute = 11 * 60 + 30,
+            daysOfWeek = ScheduleRule.ALL_DAYS_MASK,
+            targetRuleKeys = setOf("com.chat.app")
+        )
+        val settings = AppSettings(backend = FirewallBackend.SHIZUKU, schedules = listOf(ruleNight, ruleTest))
+
+        val plan = RootScheduleBuilder.buildShizukuSchedulePlan(
+            groups = groups,
+            settings = settings,
+            nowMillis = ts(2026, 12, 30, 11, 29),
+            tz = tz
+        )!!
+        assertEquals(2, plan.states.size)
+        assertEquals(28, plan.entries.size)
+        val blockedStateId = plan.states.indexOfFirst { "com.chat.app" in it }
+        assertTrue(blockedStateId >= 0)
+        assertEquals(blockedStateId, plan.initialStateId)
+
+        val tabLines = plan.formatScheduleTab().lines()
+        assertEquals(28, tabLines.size)
+        assertTrue(tabLines.all { Regex("^\\d{1,5} \\d{1,4}$").matches(it) })
+        val csv = plan.formatStatePackagesCsv()
+        assertEquals(2, csv.size)
+        assertTrue(csv[blockedStateId].contains("com.chat.app"))
+
+        // 仅针对无联网权限应用的规则对 chain3 无变化，返回 null
+        val noNetRule = ruleTest.copy(targetRuleKeys = setOf("com.local.calc"))
+        assertNull(
+            RootScheduleBuilder.buildShizukuSchedulePlan(
+                groups,
+                AppSettings(backend = FirewallBackend.SHIZUKU, schedules = listOf(noNetRule)),
+                ts(2026, 12, 30, 12, 0),
+                tz
+            )
+        )
+
+        // Root 下发与清理脚本均须清理 Shizuku 定时守护目录
+        val rootApply = FirewallScriptBuilder.buildRootApplyScript(
+            blockedUids = setOf(10050),
+            selfUid = 10466,
+            prevChain3Packages = setOf("com.vendor.ads"),
+            nextChain3Packages = setOf("com.vendor.ads")
+        )
+        assertTrue(rootApply.contains(RootScheduleBuilder.SHIZUKU_SCHED_DIR))
+        assertTrue(rootApply.contains("rm -rf \"${RootScheduleBuilder.SHIZUKU_SCHED_DIR}\""))
+
+        val rootClear = FirewallScriptBuilder.buildRootClearScript(setOf("com.vendor.ads"))
+        assertTrue(rootClear.contains(RootScheduleBuilder.SHIZUKU_SCHED_DIR))
+        assertTrue(rootClear.contains("rm -rf \"${RootScheduleBuilder.SCHED_DIR}\" \"${RootScheduleBuilder.SHIZUKU_SCHED_DIR}\""))
+
+        // 回归校验：Shizuku 状态脚本必须写入绝对路径（不含未导出的 $DIR），且 daemon.sh 必须导出 DIR 并检查退出码
+        val shizukuState0 = ShizukuFirewallService.buildStateScriptContent(0)
+        assertTrue(shizukuState0.contains("${RootScheduleBuilder.SHIZUKU_SCHED_DIR}/apply_common.sh"))
+        assertTrue(shizukuState0.contains("${RootScheduleBuilder.SHIZUKU_SCHED_DIR}/state_0_c3.list"))
+        assertFalse(shizukuState0.contains("\$DIR"))
+
+        val rootPlan = RootScheduleBuilder.buildWeeklySchedulePlan(
+            groups = listOf(userApp, sysApp),
+            settings = AppSettings(schedules = listOf(ruleNight, ruleTest)),
+            selfUid = 10466,
+            nowMillis = ts(2026, 12, 30, 11, 29),
+            tz = tz
+        )!!
+        val rootApplyWithDaemon = FirewallScriptBuilder.buildRootApplyScript(
+            blockedUids = setOf(10050),
+            selfUid = 10466,
+            prevChain3Packages = setOf("com.vendor.ads"),
+            nextChain3Packages = setOf("com.vendor.ads"),
+            rootSchedulePlan = rootPlan
+        )
+        assertTrue(rootApplyWithDaemon.contains("export DIR=\"${RootScheduleBuilder.SCHED_DIR}\""))
+        assertTrue(rootApplyWithDaemon.contains("if sh \"\$DIR/state_\${DESIRED}.sh\""))
     }
 }

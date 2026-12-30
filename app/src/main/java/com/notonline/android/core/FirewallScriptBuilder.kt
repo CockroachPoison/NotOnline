@@ -33,7 +33,9 @@ object FirewallScriptBuilder {
         blockedUids: Set<Int>,
         selfUid: Int,
         prevChain3Packages: Set<String> = emptySet(),
-        nextChain3Packages: Set<String> = emptySet()
+        nextChain3Packages: Set<String> = emptySet(),
+        selfPackage: String = "",
+        rootSchedulePlan: RootScheduleBuilder.RootSchedulePlan? = null
     ): String {
         val sortedUids = blockedUids.asSequence()
             .filter { it >= 0 && it != selfUid }
@@ -95,33 +97,56 @@ object FirewallScriptBuilder {
         sb.append("V6F=\$(apply_table ip6tables ip6tables-restore filter \"REJECT --reject-with icmp6-port-unreachable\")\n")
         sb.append("V6M=\$(apply_table ip6tables ip6tables-restore mangle DROP)\n")
 
-        // Android 13+ 联动 eBPF chain3：已开启时只做增量并发更新，未开启时并发全量下发
+        // 先停止旧守护进程（含 Shizuku 守护）并释放其后台切换期间可能额外禁用的包，再应用最新规则
+        appendStopAndReleaseStale(sb, RootScheduleBuilder.SCHED_DIR, nextValid, "ROOT")
+        appendStopAndReleaseStale(sb, RootScheduleBuilder.SHIZUKU_SCHED_DIR, nextValid, "SHIZUKU")
+        sb.append("rm -rf \"${RootScheduleBuilder.SHIZUKU_SCHED_DIR}\"\n")
+
+        // Android 13+ 联动 eBPF chain3：兼容 "chain:enabled" / "enabled" / "true"；目标为空时关闭 chain3 并释放旧包
         sb.append("C3=CHAIN3:SKIP\n")
         sb.append("if cmd connectivity help 2>/dev/null | grep -q 'set-chain3-enabled'; then\n")
-        sb.append("  CUR=\$(cmd connectivity get-chain3-enabled 2>/dev/null || true)\n")
-        if (prevValid.isNotEmpty()) {
-            sb.append("  if echo \"\$CUR\" | grep -q 'enabled'; then\n")
-            appendBatchedCmds(sb, toUnblock, "    ")
-            appendBatchedCmds(sb, toBlockDelta, "    ")
-            sb.append("    C3=CHAIN3:OK_INC\n")
-            sb.append("  else\n")
-            sb.append("    if cmd connectivity set-chain3-enabled true >/dev/null 2>&1; then\n")
-            appendBatchedCmds(sb, toUnblock, "      ")
-            appendBatchedCmds(sb, allNext, "      ")
-            sb.append("      C3=CHAIN3:OK_FULL\n")
-            sb.append("    else\n")
-            sb.append("      C3=CHAIN3:ERR\n")
-            sb.append("    fi\n")
-            sb.append("  fi\n")
+        if (nextValid.isEmpty()) {
+            appendBatchedCmds(sb, toUnblock, "  ")
+            sb.append("  cmd connectivity set-chain3-enabled false >/dev/null 2>&1 || true\n")
+            sb.append("  C3=").append(if (prevValid.isNotEmpty()) "CHAIN3:OK_INC" else "CHAIN3:OK_FULL").append("\n")
         } else {
-            sb.append("  if cmd connectivity set-chain3-enabled true >/dev/null 2>&1; then\n")
-            appendBatchedCmds(sb, allNext, "    ")
-            sb.append("    C3=CHAIN3:OK_FULL\n")
-            sb.append("  else\n")
-            sb.append("    C3=CHAIN3:ERR\n")
-            sb.append("  fi\n")
+            sb.append("  CUR=\$(cmd connectivity get-chain3-enabled 2>/dev/null || true)\n")
+            if (prevValid.isNotEmpty()) {
+                sb.append("  if echo \"\$CUR\" | grep -qiE '(enabled|^true\$)' && ! echo \"\$CUR\" | grep -qiE 'disabled|false'; then\n")
+                appendBatchedCmds(sb, toUnblock, "    ")
+                appendBatchedCmds(sb, toBlockDelta, "    ")
+                sb.append("    C3=CHAIN3:OK_INC\n")
+                sb.append("  else\n")
+                sb.append("    if cmd connectivity set-chain3-enabled true >/dev/null 2>&1; then\n")
+                appendBatchedCmds(sb, toUnblock, "      ")
+                appendBatchedCmds(sb, allNext, "      ")
+                sb.append("      C3=CHAIN3:OK_FULL\n")
+                sb.append("    else\n")
+                sb.append("      C3=CHAIN3:ERR\n")
+                sb.append("    fi\n")
+                sb.append("  fi\n")
+            } else {
+                sb.append("  if cmd connectivity set-chain3-enabled true >/dev/null 2>&1; then\n")
+                appendBatchedCmds(sb, allNext, "    ")
+                sb.append("    C3=CHAIN3:OK_FULL\n")
+                sb.append("  else\n")
+                sb.append("    C3=CHAIN3:ERR\n")
+                sb.append("  fi\n")
+            }
         }
         sb.append("fi\n")
+        if (isValidPackageName(selfPackage)) {
+            // 为自身豁免 Doze、精确闹钟与后台运行限制，避免定时任务被系统冻结
+            sb.append("dumpsys deviceidle whitelist +$selfPackage >/dev/null 2>&1 &\n")
+            sb.append("cmd appops set $selfPackage SCHEDULE_EXACT_ALARM allow >/dev/null 2>&1 &\n")
+            sb.append("cmd appops set $selfPackage RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 &\n")
+            sb.append("wait\n")
+        }
+        if (rootSchedulePlan != null) {
+            sb.append(RootScheduleBuilder.buildInstallAndLaunchSnippet(rootSchedulePlan, nextValid))
+        } else {
+            sb.append(RootScheduleBuilder.buildStopDaemonSnippet(keepDir = false))
+        }
         sb.append("echo \"DIAG:v4_filter=\$V4F v4_mangle=\$V4M v6_filter=\$V6F v6_mangle=\$V6M \$C3\"\n")
         sb.append("if [ ${sortedUids.size} -gt 0 ] && [ \"\$V4F\" = \"0\" ] && [ \"\$V4M\" = \"0\" ] && [ \"\$C3\" != \"CHAIN3:OK_INC\" ] && [ \"\$C3\" != \"CHAIN3:OK_FULL\" ]; then\n")
         sb.append("  echo ERR:NO_RULE_APPLIED\n")
@@ -136,6 +161,8 @@ object FirewallScriptBuilder {
         val toUnblock = prevValid.sorted().map { "cmd connectivity set-package-networking-enabled true $it" }
         val sb = StringBuilder()
         sb.append("export PATH=/system/bin:/system/xbin:/vendor/bin:\$PATH\n")
+        sb.append(RootScheduleBuilder.buildStopDaemonSnippet(keepDir = true))
+        sb.append(RootScheduleBuilder.buildStopDirDaemonSnippet(RootScheduleBuilder.SHIZUKU_SCHED_DIR, keepDir = true))
         sb.append("clear_table() {\n")
         sb.append("  BIN=\"\$1\"\n")
         sb.append("  TBL=\"\$2\"\n")
@@ -151,18 +178,69 @@ object FirewallScriptBuilder {
         sb.append("clear_table ip6tables filter\n")
         sb.append("clear_table ip6tables mangle\n")
         sb.append("if cmd connectivity help 2>/dev/null | grep -q 'set-chain3-enabled'; then\n")
-        // 先关闭总开关立即恢复全网，再并发清理单个包状态
+        // 先关闭总开关立即恢复全网，再并发清理单个包状态（含后台守护记录的 cur_chain3.list）
         sb.append("  cmd connectivity set-chain3-enabled false >/dev/null 2>&1 || true\n")
         appendBatchedCmds(sb, toUnblock, "  ")
+        appendUnblockDirList(sb, RootScheduleBuilder.SCHED_DIR)
+        appendUnblockDirList(sb, RootScheduleBuilder.SHIZUKU_SCHED_DIR)
         sb.append("fi\n")
+        sb.append("rm -rf \"${RootScheduleBuilder.SCHED_DIR}\" \"${RootScheduleBuilder.SHIZUKU_SCHED_DIR}\"\n")
         sb.append("echo OK:CLEARED\n")
         return sb.toString()
+    }
+
+    private fun appendStopAndReleaseStale(
+        sb: StringBuilder,
+        dir: String,
+        nextValid: Set<String>,
+        tag: String
+    ) {
+        sb.append(RootScheduleBuilder.buildStopDirDaemonSnippet(dir, keepDir = true))
+        sb.append("if [ -s \"$dir/cur_chain3.list\" ]; then\n")
+        if (nextValid.isEmpty()) {
+            sb.append("  _EXTRA_UNB=\"\$(cat \"$dir/cur_chain3.list\" 2>/dev/null || true)\"\n")
+        } else {
+            sb.append("  _NEXT_TMP=\"$dir/_next_c3.tmp\"\n")
+            sb.append("  cat <<'EOF_NEXT_C3_").append(tag).append("' > \"\$_NEXT_TMP\"\n")
+            nextValid.sorted().forEach { sb.append(it).append('\n') }
+            sb.append("EOF_NEXT_C3_").append(tag).append("\n")
+            sb.append("  _EXTRA_UNB=\"\$(grep -Fvx -f \"\$_NEXT_TMP\" \"$dir/cur_chain3.list\" 2>/dev/null || true)\"\n")
+            sb.append("  rm -f \"\$_NEXT_TMP\"\n")
+        }
+        sb.append("  _EC=0\n")
+        sb.append("  for _P in \$_EXTRA_UNB; do\n")
+        sb.append("    cmd connectivity set-package-networking-enabled true \"\$_P\" >/dev/null 2>&1 &\n")
+        sb.append("    _EC=\$((_EC + 1))\n")
+        sb.append("    if [ \$((_EC % 8)) -eq 0 ]; then wait; fi\n")
+        sb.append("  done\n")
+        sb.append("  wait\n")
+        sb.append("fi\n")
+    }
+
+    private fun appendUnblockDirList(sb: StringBuilder, dir: String) {
+        sb.append("  if [ -s \"$dir/cur_chain3.list\" ]; then\n")
+        sb.append("    _EC=0\n")
+        sb.append("    while read -r _P; do\n")
+        sb.append("      [ -n \"\$_P\" ] || continue\n")
+        sb.append("      cmd connectivity set-package-networking-enabled true \"\$_P\" >/dev/null 2>&1 &\n")
+        sb.append("      _EC=\$((_EC + 1))\n")
+        sb.append("      if [ \$((_EC % 8)) -eq 0 ]; then wait; fi\n")
+        sb.append("    done < \"$dir/cur_chain3.list\"\n")
+        sb.append("    wait\n")
+        sb.append("  fi\n")
     }
 
     fun buildShizukuApplyCommands(prevPackages: Set<String>, nextPackages: Set<String>): List<String> {
         val prevValid = prevPackages.filterTo(LinkedHashSet()) { isValidPackageName(it) }
         val nextValid = nextPackages.filterTo(LinkedHashSet()) { isValidPackageName(it) }
         val cmds = ArrayList<String>()
+        if (nextValid.isEmpty()) {
+            cmds.add("cmd connectivity set-chain3-enabled false")
+            for (pkg in prevValid.sorted()) {
+                cmds.add("cmd connectivity set-package-networking-enabled true $pkg")
+            }
+            return cmds
+        }
         cmds.add("cmd connectivity set-chain3-enabled true")
         for (pkg in (prevValid - nextValid).sorted()) {
             cmds.add("cmd connectivity set-package-networking-enabled true $pkg")

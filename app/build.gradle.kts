@@ -13,8 +13,8 @@ android {
         applicationId = "com.notonline.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.0.0"
+        versionCode = 17
+        versionName = "1.0.1"
     }
 
     val keystorePath = System.getenv("KEYSTORE_PATH")

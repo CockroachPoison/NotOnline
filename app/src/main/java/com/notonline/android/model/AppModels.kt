@@ -130,6 +130,7 @@ data class AppSettings(
     val blockedUserKeys: Set<String> = emptySet(),
     val appliedShizukuPackages: Set<String> = emptySet(),
     val lastVpnBlockedPackages: Set<String> = emptySet(),
+    val lastScheduleSyncMillis: Long = 0L,
     val schedules: List<ScheduleRule> = emptyList(),
     val uiStyle: UiStyle = UiStyle.MIUIX,
     val colorMode: ThemeColorMode = ThemeColorMode.SYSTEM,

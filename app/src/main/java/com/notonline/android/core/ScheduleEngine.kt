@@ -119,6 +119,30 @@ object ScheduleEngine {
         return earliest
     }
 
+    // 处理系统提前触发（最多提前 30 秒）或延迟触发闹钟时的有效评估时间戳
+    fun computeEffectiveTickMillis(nowMillis: Long, targetTimeMillis: Long): Long {
+        if (targetTimeMillis <= 0L) return nowMillis
+        if (targetTimeMillis in nowMillis..(nowMillis + 30_000L)) {
+            return targetTimeMillis + 1_000L
+        }
+        if (nowMillis >= targetTimeMillis) {
+            return maxOf(nowMillis, targetTimeMillis + 1_000L)
+        }
+        return nowMillis
+    }
+
+    // 判断自上次同步至当前时刻之间是否跨过了任一启用规则的切换边界
+    fun hasBoundaryBetween(
+        rules: List<ScheduleRule>,
+        lastAppliedMillis: Long,
+        nowMillis: Long,
+        tz: TimeZone = TimeZone.getDefault()
+    ): Boolean {
+        if (lastAppliedMillis <= 0L || nowMillis <= lastAppliedMillis) return false
+        val nextAfterLast = findNextBoundaryMillis(rules, lastAppliedMillis, tz) ?: return false
+        return nextAfterLast <= nowMillis
+    }
+
     fun formatMinute(minute: Int): String {
         val safe = minute.coerceIn(0, 1439)
         return String.format(Locale.US, "%02d:%02d", safe / 60, safe % 60)

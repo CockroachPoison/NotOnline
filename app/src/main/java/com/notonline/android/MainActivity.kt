@@ -12,6 +12,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -84,6 +85,7 @@ import com.notonline.android.model.ScheduleAction
 import com.notonline.android.model.ScheduleRule
 import com.notonline.android.model.UidGroup
 import com.notonline.android.model.UiStyle
+import com.notonline.android.service.FirewallActionService
 import com.notonline.android.service.NotOnlineTileService
 import com.notonline.android.theme.LocalPalette
 import com.notonline.android.theme.NotOnlineTheme
@@ -117,6 +119,7 @@ class MainActivity : ComponentActivity() {
     private val appsLoading = mutableStateOf(true)
     private var reapplyJob: Job? = null
     private var pendingEnableAfterVpn = false
+    private var vpnRequestStartMs: Long = 0L
     private var rootInventoryLoaded = false
 
     private val requestNotifyLauncher = registerForActivityResult(
@@ -134,6 +137,18 @@ class MainActivity : ComponentActivity() {
             enableAndApply()
         } else {
             pendingEnableAfterVpn = false
+            if (result.resultCode != Activity.RESULT_OK) {
+                val elapsed = SystemClock.elapsedRealtime() - vpnRequestStartMs
+                val alwaysOn = readAlwaysOnVpnPackage()
+                if ((!alwaysOn.isNullOrBlank() && alwaysOn != packageName) || elapsed in 0L..350L) {
+                    Toast.makeText(
+                        this,
+                        AppStrings.get(settingsStore.settings.value.language, "toast_vpn_always_on_conflict"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    openSystemVpnSettings()
+                }
+            }
         }
     }
 
@@ -191,8 +206,15 @@ class MainActivity : ComponentActivity() {
             }
             LaunchedEffect(Unit) {
                 while (true) {
-                    delay(15_000L)
+                    delay(5_000L)
                     nowMillis = System.currentTimeMillis()
+                    val cur = settingsStore.settings.value
+                    if (cur.firewallEnabled &&
+                        cur.schedules.any { it.enabled } &&
+                        ScheduleEngine.hasBoundaryBetween(cur.schedules, cur.lastScheduleSyncMillis, nowMillis)
+                    ) {
+                        syncCurrentRules(showToast = false)
+                    }
                 }
             }
 
@@ -433,18 +455,18 @@ class MainActivity : ComponentActivity() {
                                                     isNewEditorRule = false
                                                 },
                                                 onToggleRule = { rule, enabled ->
-                                                    val next = settingsStore.update { cur ->
+                                                    val next = settingsStore.update(commit = true) { cur ->
                                                         cur.copy(
                                                             schedules = cur.schedules.map {
                                                                 if (it.id == rule.id) it.copy(enabled = enabled) else it
                                                             }
                                                         )
                                                     }
-                                                    FirewallScheduler.syncAlarm(this@MainActivity, next)
-                                                    scheduleReapplyIfEnabled()
+                                                    applyScheduleChangeImmediately(next)
                                                 },
                                                 onEnableFirewall = { enableAndApply() },
-                                                onRequestExactAlarm = { requestExactAlarmPermission() }
+                                                onRequestExactAlarm = { requestExactAlarmPermission() },
+                                                onOpenVpnSettings = { openSystemVpnSettings() }
                                             )
                                         }
                                         else -> {
@@ -550,7 +572,7 @@ class MainActivity : ComponentActivity() {
                                         groups = groups,
                                         onDismiss = { editorRule = null },
                                         onSave = { saved ->
-                                            val next = settingsStore.update { cur ->
+                                            val next = settingsStore.update(commit = true) { cur ->
                                                 val list = if (cur.schedules.any { it.id == saved.id }) {
                                                     cur.schedules.map { if (it.id == saved.id) saved else it }
                                                 } else {
@@ -559,8 +581,7 @@ class MainActivity : ComponentActivity() {
                                                 cur.copy(schedules = list)
                                             }
                                             editorRule = null
-                                            FirewallScheduler.syncAlarm(this@MainActivity, next)
-                                            scheduleReapplyIfEnabled()
+                                            applyScheduleChangeImmediately(next)
                                             Toast.makeText(
                                                 this@MainActivity,
                                                 AppStrings.get(next.language, "toast_sched_saved"),
@@ -569,12 +590,11 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onDelete = if (!isNewEditorRule) {
                                             {
-                                                val next = settingsStore.update { cur ->
+                                                val next = settingsStore.update(commit = true) { cur ->
                                                     cur.copy(schedules = cur.schedules.filterNot { it.id == currentEditor.id })
                                                 }
                                                 editorRule = null
-                                                FirewallScheduler.syncAlarm(this@MainActivity, next)
-                                                scheduleReapplyIfEnabled()
+                                                applyScheduleChangeImmediately(next)
                                                 Toast.makeText(
                                                     this@MainActivity,
                                                     AppStrings.get(next.language, "toast_sched_deleted"),
@@ -601,12 +621,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        settingsStore.reload()
+        val settings = settingsStore.reload()
         notificationsGranted.value = hasNotificationPermission()
         batteryOptIgnored.value = isIgnoringBatteryOpt()
         exactAlarmAllowed.value = FirewallScheduler.canScheduleExactAlarms(this)
         launcherIconHidden.value = LauncherIconHelper.isLauncherIconHidden(this)
         refreshBackendStatus()
+        if (settings.firewallEnabled) {
+            val now = System.currentTimeMillis()
+            FirewallScheduler.syncAlarm(this, settings, afterMillis = now)
+            if (settings.schedules.any { it.enabled } &&
+                (settings.lastScheduleSyncMillis <= 0L ||
+                    ScheduleEngine.hasBoundaryBetween(settings.schedules, settings.lastScheduleSyncMillis, now))
+            ) {
+                syncCurrentRules(showToast = false)
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -730,6 +760,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyScheduleChangeImmediately(next: AppSettings) {
+        val now = System.currentTimeMillis()
+        FirewallScheduler.syncAlarm(this@MainActivity, next, afterMillis = now)
+        if (next.firewallEnabled) {
+            if (!FirewallActionService.startScheduleSync(this@MainActivity, now)) {
+                syncCurrentRules(showToast = false)
+            }
+        }
+    }
+
     private fun scheduleReapplyIfEnabled() {
         if (!settingsStore.settings.value.firewallEnabled) return
         reapplyJob?.cancel()
@@ -749,14 +789,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun readAlwaysOnVpnPackage(): String? {
+        return try {
+            Settings.Secure.getString(contentResolver, "always_on_vpn_app")
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun requestVpnPermission(enableAfter: Boolean) {
-        val intent = VpnService.prepare(this)
+        val alwaysOn = readAlwaysOnVpnPackage()
+        if (!alwaysOn.isNullOrBlank() && alwaysOn != packageName) {
+            Toast.makeText(
+                this,
+                AppStrings.get(settingsStore.settings.value.language, "toast_vpn_always_on_conflict"),
+                Toast.LENGTH_LONG
+            ).show()
+            openSystemVpnSettings()
+            return
+        }
+        val intent = try {
+            VpnService.prepare(this)
+        } catch (_: Throwable) {
+            Toast.makeText(
+                this,
+                AppStrings.get(settingsStore.settings.value.language, "toast_vpn_always_on_conflict"),
+                Toast.LENGTH_LONG
+            ).show()
+            openSystemVpnSettings()
+            return
+        }
         if (intent == null) {
             refreshBackendStatus(FirewallBackend.VPN)
             if (enableAfter) enableAndApply()
         } else {
             pendingEnableAfterVpn = enableAfter
-            requestVpnLauncher.launch(intent)
+            vpnRequestStartMs = SystemClock.elapsedRealtime()
+            try {
+                requestVpnLauncher.launch(intent)
+            } catch (_: Throwable) {
+                pendingEnableAfterVpn = false
+                Toast.makeText(
+                    this,
+                    AppStrings.get(settingsStore.settings.value.language, "toast_vpn_always_on_conflict"),
+                    Toast.LENGTH_LONG
+                ).show()
+                openSystemVpnSettings()
+            }
         }
     }
 

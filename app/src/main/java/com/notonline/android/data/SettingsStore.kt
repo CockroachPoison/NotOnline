@@ -46,6 +46,7 @@ class SettingsStore(context: Context) {
             blockedUserKeys = prefs.getStringSet(KEY_BLOCKED_USER, null)?.toSet().orEmpty(),
             appliedShizukuPackages = prefs.getStringSet(KEY_APPLIED_SHIZUKU, null)?.toSet().orEmpty(),
             lastVpnBlockedPackages = prefs.getStringSet(KEY_LAST_VPN_PKGS, null)?.toSet().orEmpty(),
+            lastScheduleSyncMillis = prefs.getLong(KEY_LAST_SCHEDULE_SYNC, 0L),
             schedules = ScheduleEngine.decodeRules(prefs.getString(KEY_SCHEDULES, null)),
             uiStyle = uiStyle,
             colorMode = colorMode,
@@ -77,6 +78,7 @@ class SettingsStore(context: Context) {
             .putStringSet(KEY_BLOCKED_USER, HashSet(next.blockedUserKeys))
             .putStringSet(KEY_APPLIED_SHIZUKU, HashSet(next.appliedShizukuPackages))
             .putStringSet(KEY_LAST_VPN_PKGS, HashSet(next.lastVpnBlockedPackages))
+            .putLong(KEY_LAST_SCHEDULE_SYNC, next.lastScheduleSyncMillis)
             .putString(KEY_SCHEDULES, ScheduleEngine.encodeRules(next.schedules))
             .putString(KEY_UI_STYLE, next.uiStyle.name)
             .putString(KEY_COLOR_MODE, next.colorMode.name)
@@ -113,6 +115,7 @@ class SettingsStore(context: Context) {
         private const val KEY_BLOCKED_USER = "blocked_user_keys"
         private const val KEY_APPLIED_SHIZUKU = "applied_shizuku_pkgs"
         private const val KEY_LAST_VPN_PKGS = "last_vpn_blocked_pkgs"
+        private const val KEY_LAST_SCHEDULE_SYNC = "last_schedule_sync_ms"
         private const val KEY_SCHEDULES = "schedule_rules_v1"
         private const val KEY_UI_STYLE = "ui_style"
         private const val KEY_COLOR_MODE = "color_mode"

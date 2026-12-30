@@ -51,7 +51,7 @@ object AppStrings {
         "status_applying" to "正在应用...",
         "status_active" to "拦截中",
         "hero_blocked_line" to "系统禁网 {0} · 用户禁网 {1}",
-        "version_line" to "1.0.0 · {0}",
+        "version_line" to "1.0.1 · {0}",
 
         // 主页
         "btn_turn_on" to "开启拦截",
@@ -142,6 +142,7 @@ object AppStrings {
         "toast_user_cleared" to "已放行全部用户应用",
         "toast_synced" to "规则已同步",
         "toast_need_auth" to "请先完成当前模式的权限授权",
+        "toast_vpn_always_on_conflict" to "系统 VPN 弹窗被拦截，请先关闭其他应用的「始终开启的 VPN」",
         "toast_sched_saved" to "定时规则已保存",
         "toast_sched_deleted" to "已删除定时规则",
 
@@ -151,6 +152,8 @@ object AppStrings {
         "sched_empty_desc" to "按时段自动禁网或放行指定应用",
         "sched_fw_off_hint" to "拦截总开关未开启，定时规则暂不生效",
         "sched_exact_hint" to "未授予精确闹钟权限，切换时间可能有延迟",
+        "sched_vpn_lock_hint" to "VPN 模式下请锁定后台卡片，上滑清理会强停 VPN 与定时任务；也可开启「始终开启的 VPN」",
+        "sched_vpn_open_settings" to "VPN 设置",
         "sched_next_switch" to "下次切换：{0}",
         "sched_status_line" to "已启用 {0} 条 · 当前生效 {1} 条",
         "sched_active_now" to "生效中",
@@ -222,7 +225,7 @@ object AppStrings {
 
         // 关于
         "sec_about" to "关于",
-        "about_version" to "1.0.0",
+        "about_version" to "1.0.1",
         "label_channel" to "Telegram 频道",
 
         // 通知与错误
@@ -281,7 +284,7 @@ object AppStrings {
         "status_applying" to "Applying...",
         "status_active" to "Active",
         "hero_blocked_line" to "System {0} · User {1} blocked",
-        "version_line" to "1.0.0 · {0}",
+        "version_line" to "1.0.1 · {0}",
 
         // Home
         "btn_turn_on" to "Enable",
@@ -372,6 +375,7 @@ object AppStrings {
         "toast_user_cleared" to "All user apps allowed",
         "toast_synced" to "Rules synced",
         "toast_need_auth" to "Grant permission for current mode first",
+        "toast_vpn_always_on_conflict" to "VPN prompt blocked; disable Always-on VPN on other apps first",
         "toast_sched_saved" to "Schedule saved",
         "toast_sched_deleted" to "Schedule deleted",
 
@@ -381,6 +385,8 @@ object AppStrings {
         "sched_empty_desc" to "Automatically block or allow selected apps on a schedule",
         "sched_fw_off_hint" to "Firewall is off; schedules apply once enabled",
         "sched_exact_hint" to "Exact alarm permission not granted; transitions may be delayed",
+        "sched_vpn_lock_hint" to "In VPN mode, lock this app in Recents. Swiping it away stops the VPN and schedules; you can also enable Always-on VPN.",
+        "sched_vpn_open_settings" to "VPN Settings",
         "sched_next_switch" to "Next switch: {0}",
         "sched_status_line" to "{0} enabled · {1} active",
         "sched_active_now" to "Active",
@@ -452,7 +458,7 @@ object AppStrings {
 
         // About
         "sec_about" to "About",
-        "about_version" to "1.0.0",
+        "about_version" to "1.0.1",
         "label_channel" to "Telegram Channel",
 
         // Notifications & errors

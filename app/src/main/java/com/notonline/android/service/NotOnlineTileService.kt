@@ -10,6 +10,7 @@ import android.util.Log
 import com.notonline.android.MainActivity
 import com.notonline.android.core.FirewallController
 import com.notonline.android.core.FirewallScheduler
+import com.notonline.android.core.ScheduleEngine
 import com.notonline.android.data.SettingsStore
 import com.notonline.android.i18n.AppStrings
 import com.notonline.android.model.AppLanguage
@@ -21,6 +22,16 @@ class NotOnlineTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         refreshTile()
+        val settings = SettingsStore.getInstance(this).settings.value
+        if (settings.firewallEnabled && settings.schedules.any { it.enabled }) {
+            val now = System.currentTimeMillis()
+            FirewallScheduler.syncAlarm(this, settings, afterMillis = now)
+            if (settings.lastScheduleSyncMillis > 0L &&
+                ScheduleEngine.hasBoundaryBetween(settings.schedules, settings.lastScheduleSyncMillis, now)
+            ) {
+                FirewallActionService.startScheduleSync(this, now)
+            }
+        }
     }
 
     override fun onTileAdded() {
